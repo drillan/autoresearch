@@ -176,10 +176,7 @@ class GPT(nn.Module):
         head_dim = self.config.n_embd // self.config.n_head
         cos, sin = self._precompute_rotary_embeddings(self.rotary_seq_len, head_dim)
         self.cos, self.sin = cos, sin
-        # Cast embeddings to fp16 (T4 does not natively support bf16)
-        self.transformer.wte.to(dtype=torch.float16)
-        for ve in self.value_embeds.values():
-            ve.to(dtype=torch.float16)
+        # Keep embeddings in FP32 (autocast handles FP16 casting; FP32 grads for GradScaler)
 
     def _precompute_rotary_embeddings(self, seq_len, head_dim, base=10000, device=None):
         if device is None:
@@ -449,7 +446,7 @@ FINAL_LR_FRAC = 0.0     # final LR as fraction of initial
 
 # Model size
 DEPTH = 8               # number of transformer layers
-DEVICE_BATCH_SIZE = 128  # per-device batch size (reduce if OOM)
+DEVICE_BATCH_SIZE = 32   # per-device batch size (reduced for T4 15GB VRAM)
 
 # ---------------------------------------------------------------------------
 # Setup: tokenizer, model, optimizer, dataloader
@@ -461,6 +458,7 @@ torch.cuda.manual_seed(42)
 torch.set_float32_matmul_precision("high")
 device = torch.device("cuda")
 autocast_ctx = torch.amp.autocast(device_type="cuda", dtype=torch.float16)
+grad_scaler = torch.amp.GradScaler()
 T4_FP16_PEAK_FLOPS = 65.13e12
 
 tokenizer = Tokenizer.from_directory()
@@ -549,7 +547,7 @@ while True:
             loss = model(x, y)
         train_loss = loss.detach()
         loss = loss / grad_accum_steps
-        loss.backward()
+        grad_scaler.scale(loss).backward()
         x, y, epoch = next(train_loader)
 
     # Progress and schedules
@@ -562,7 +560,9 @@ while True:
         if group['kind'] == 'muon':
             group["momentum"] = muon_momentum
             group["weight_decay"] = muon_weight_decay
+    grad_scaler.unscale_(optimizer)
     optimizer.step()
+    grad_scaler.update()
     model.zero_grad(set_to_none=True)
 
     train_loss_f = train_loss.item()
